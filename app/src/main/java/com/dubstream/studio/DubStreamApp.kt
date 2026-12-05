@@ -1,8 +1,8 @@
 package com.dubstream.studio
 
 import android.app.Application
-import com.yausername.youtubedl_android.Aria2c
-import com.yausername.youtubedl_android.FFmpeg
+import com.yausername.aria2c.Aria2c
+import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
