@@ -31,10 +31,23 @@ object YtDlpEngine {
         "ur" to "urd", "vi" to "vie", "zh" to "zho"
     )
 
+    private val priorityOrder = listOf(
+        "hi", "en", "en-us", "en-gb", "ta", "te", "bn", "mr", "pa",
+        "gu", "kn", "ml", "ur", "es", "fr", "de", "ja", "ko", "ar"
+    )
+
+    private val progressRegex = Regex("""\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+\S+(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?""")
+
     fun isValidYouTubeUrl(raw: String): Boolean {
         val trimmed = raw.trim().lowercase(Locale.ROOT)
-        return trimmed.startsWith("http://") || trimmed.startsWith("https://") &&
+        return (trimmed.startsWith("http://") || trimmed.startsWith("https://")) &&
             (trimmed.contains("youtube.com") || trimmed.contains("youtu.be"))
+    }
+
+    fun extractFirstYouTubeUrl(raw: String): String? {
+        val match = Regex("""https?://\S+""").find(raw) ?: return null
+        val url = match.value.trimEnd(',', '.', ')', ']')
+        return url.takeIf { isValidYouTubeUrl(it) }
     }
 
     fun getAppDownloadsDir(context: Context): File {
@@ -114,8 +127,10 @@ object YtDlpEngine {
             } else if (vcodec != "none" && acodec == "none") {
                 val height = f.optInt("height", 0)
                 if (height <= 0) continue
+                val width = f.optInt("width", 0)
+                val effectiveQuality = if (width in 1 until height) width else height
                 val score = scoreVideo(f)
-                val prev = videoMap[height]
+                val prev = videoMap[effectiveQuality]
                 if (prev == null || score > prev.first) {
                     val fps = if (f.has("fps") && !f.isNull("fps")) {
                         f.optDouble("fps", 0.0).roundToInt().takeIf { it > 0 }
@@ -126,9 +141,9 @@ object YtDlpEngine {
                         else -> null
                     }?.takeIf { it > 0L }
 
-                    videoMap[height] = score to VideoQualityInfo(
-                        height = height,
-                        label = "${height}p",
+                    videoMap[effectiveQuality] = score to VideoQualityInfo(
+                        height = effectiveQuality,
+                        label = "${effectiveQuality}p",
                         formatId = formatId,
                         ext = ext,
                         vcodec = vcodec,
@@ -142,8 +157,7 @@ object YtDlpEngine {
         val audioTracks = audioMap.values
             .map { it.second }
             .sortedWith(
-                compareByDescending<AudioTrackInfo> { it.isOriginal }
-                    .thenByDescending { it.langCode == "hi" }
+                compareBy<AudioTrackInfo> { languageRank(it) }
                     .thenBy { it.displayName }
             )
 
@@ -161,6 +175,14 @@ object YtDlpEngine {
             audioTracks = audioTracks,
             videoQualities = videoQualities
         )
+    }
+
+    private fun languageRank(track: AudioTrackInfo): Int {
+        val code = track.langCode.lowercase(Locale.ROOT)
+        if (code == "hi" || code.startsWith("hi-")) return 0
+        if (track.isOriginal) return 1
+        val idx = priorityOrder.indexOfFirst { code == it || code.startsWith("$it-") }
+        return if (idx >= 0) idx + 2 else 100
     }
 
     fun download(
@@ -184,55 +206,124 @@ object YtDlpEngine {
                 val qTag = videoQuality?.label?.let { "_$it" } ?: ""
                 val outTemplate = File(outDir, "${safeTitle}${qTag} [$langTags].%(ext)s").absolutePath
 
+                val needsAudioAac = container == ContainerFormat.MP4 &&
+                    selectedTracks.any { it.ext == "webm" || it.acodec.contains("opus", ignoreCase = true) }
+
                 val req = YoutubeDLRequest(info.webpageUrl).apply {
                     addOption("-f", "$videoFmt+$audioChain")
                     if (selectedTracks.size > 1) {
                         addOption("--audio-multistreams")
                     }
                     addOption("--merge-output-format", container.ext)
-                    addOption("--concurrent-fragments", "8")
-                    addOption("--downloader", "libaria2c.so")
-                    addOption("--external-downloader-args", "aria2c:--max-connection-per-server=16 --split=16 --min-split-size=1M")
-                    addOption("--no-playlist")
-                    addOption("--no-warnings")
+                    if (needsAudioAac) {
+                        addOption("--postprocessor-args", "Merger+ffmpeg:-c:v copy -c:a aac -b:a 192k")
+                    }
+                    addFastNativeOptions(this)
                     addOption("-o", outTemplate)
                 }
 
+                val totalStreams = 1 + selectedTracks.size
+                var streamIdx = -1
+                var lastOverall = 0f
+
                 val before = outDir.listFiles()?.map { it.name }?.toSet() ?: emptySet()
                 YoutubeDL.getInstance().execute(req) { progress, eta, line ->
-                    val pct = progress.coerceIn(0f, 100f)
-                    val msg = if (eta > 0) "Downloading & merging (${eta}s left)..." else line.take(60)
-                    onProgress(pct, msg)
+                    val trimmed = line.trim()
+                    if (trimmed.contains("[download] Destination:") ||
+                        trimmed.contains("has already been downloaded")
+                    ) {
+                        streamIdx = (streamIdx + 1).coerceAtMost(totalStreams - 1)
+                    }
+
+                    if (trimmed.startsWith("[Merger]") || trimmed.startsWith("[Fixup")) {
+                        lastOverall = maxOf(lastOverall, 94f)
+                        onProgress(lastOverall, "Merging video & audio with FFmpeg...")
+                        return@execute
+                    }
+
+                    val match = progressRegex.find(trimmed)
+                    val parsedPct = match?.groupValues?.getOrNull(1)?.toFloatOrNull()
+                        ?: progress.takeIf { it >= 0f }
+                    val speed = match?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+                    val etaStr = match?.groupValues?.getOrNull(3)?.takeIf { it.isNotBlank() }
+                        ?: eta.takeIf { it > 0L }?.let { "${it}s" }
+
+                    if (parsedPct != null) {
+                        val activeIdx = streamIdx.coerceAtLeast(0)
+                        val overall = ((activeIdx + parsedPct.coerceIn(0f, 100f) / 100f) / totalStreams) * 92f
+                        lastOverall = maxOf(lastOverall, overall.coerceIn(0f, 92f))
+                        val label = if (activeIdx == 0) "Video" else {
+                            selectedTracks.getOrNull(activeIdx - 1)?.displayName ?: "Audio"
+                        }
+                        val meta = listOfNotNull(speed, etaStr?.let { "ETA $it" }).joinToString(" • ")
+                        val msg = if (meta.isNotEmpty()) "Downloading $label • $meta" else "Downloading $label..."
+                        onProgress(lastOverall, msg)
+                    }
                 }
-                val after = outDir.listFiles()?.filter { it.isFile && it.name !in before && !it.name.endsWith(".part") }.orEmpty()
+                val after = outDir.listFiles()?.filter {
+                    it.isFile && it.name !in before && !it.name.endsWith(".part")
+                }.orEmpty()
                 createdFiles.addAll(after)
             }
 
             DownloadMode.SEPARATE_MP4 -> {
                 val videoFmt = videoQuality?.formatId ?: "bestvideo"
                 val qTag = videoQuality?.label?.let { "_$it" } ?: ""
+                val totalStreams = selectedTracks.size * 2
+                var globalStreamIdx = -1
+
                 selectedTracks.forEachIndexed { idx, track ->
                     val langTag = sanitizeFilename(track.langCode)
                     val outTemplate = File(outDir, "${safeTitle}${qTag} [$langTag].%(ext)s").absolutePath
+                    val needsAudioAac = track.ext == "webm" || track.acodec.contains("opus", ignoreCase = true)
+
                     val req = YoutubeDLRequest(info.webpageUrl).apply {
                         addOption("-f", "$videoFmt+${track.formatId}")
                         addOption("--merge-output-format", "mp4")
-                        addOption("--concurrent-fragments", "8")
-                        addOption("--downloader", "libaria2c.so")
-                        addOption("--external-downloader-args", "aria2c:--max-connection-per-server=16 --split=16 --min-split-size=1M")
-                        addOption("--no-playlist")
-                        addOption("--no-warnings")
+                        if (needsAudioAac) {
+                            addOption("--postprocessor-args", "Merger+ffmpeg:-c:v copy -c:a aac -b:a 192k")
+                        }
+                        addFastNativeOptions(this)
                         addOption("-o", outTemplate)
                     }
+
+                    val minIdx = idx * 2
+                    var localStream = -1
+                    var lastOverall = (idx.toFloat() / selectedTracks.size) * 92f
                     val before = outDir.listFiles()?.map { it.name }?.toSet() ?: emptySet()
-                    YoutubeDL.getInstance().execute(req) { progress, eta, _ ->
-                        val base = (idx.toFloat() / selectedTracks.size) * 100f
-                        val part = (progress.coerceIn(0f, 100f) / selectedTracks.size)
-                        val msg = "Downloading ${track.displayName} (${idx + 1}/${selectedTracks.size})" +
-                            if (eta > 0) " • ${eta}s" else ""
-                        onProgress(base + part, msg)
+
+                    YoutubeDL.getInstance().execute(req) { progress, eta, line ->
+                        val trimmed = line.trim()
+                        if (trimmed.contains("[download] Destination:") ||
+                            trimmed.contains("has already been downloaded")
+                        ) {
+                            localStream = (localStream + 1).coerceAtMost(1)
+                            globalStreamIdx = (minIdx + localStream).coerceAtMost(totalStreams - 1)
+                        }
+                        if (trimmed.startsWith("[Merger]")) {
+                            val mergePct = ((idx + 0.95f) / selectedTracks.size) * 92f
+                            lastOverall = maxOf(lastOverall, mergePct)
+                            onProgress(lastOverall, "Merging ${track.displayName} MP4...")
+                            return@execute
+                        }
+
+                        val match = progressRegex.find(trimmed)
+                        val parsedPct = match?.groupValues?.getOrNull(1)?.toFloatOrNull()
+                            ?: progress.takeIf { it >= 0f }
+                        val speed = match?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+
+                        if (parsedPct != null) {
+                            val activeGlobal = globalStreamIdx.coerceAtLeast(minIdx)
+                            val overall = ((activeGlobal + parsedPct.coerceIn(0f, 100f) / 100f) / totalStreams) * 92f
+                            lastOverall = maxOf(lastOverall, overall.coerceIn(0f, 92f))
+                            val sub = if (localStream <= 0) "Video" else track.displayName
+                            val speedPart = speed?.let { " • $it" } ?: ""
+                            onProgress(lastOverall, "Downloading $sub (${idx + 1}/${selectedTracks.size})$speedPart")
+                        }
                     }
-                    val after = outDir.listFiles()?.filter { it.isFile && it.name !in before && !it.name.endsWith(".part") }.orEmpty()
+                    val after = outDir.listFiles()?.filter {
+                        it.isFile && it.name !in before && !it.name.endsWith(".part")
+                    }.orEmpty()
                     createdFiles.addAll(after)
                 }
             }
@@ -243,29 +334,34 @@ object YtDlpEngine {
                     val outTemplate = File(outDir, "$safeTitle [$langTag].%(ext)s").absolutePath
                     val req = YoutubeDLRequest(info.webpageUrl).apply {
                         addOption("-f", track.formatId)
-                        addOption("--concurrent-fragments", "8")
-                        addOption("--downloader", "libaria2c.so")
-                        addOption("--external-downloader-args", "aria2c:--max-connection-per-server=16 --split=16 --min-split-size=1M")
-                        addOption("--no-playlist")
-                        addOption("--no-warnings")
+                        addFastNativeOptions(this)
                         addOption("-o", outTemplate)
                     }
+                    var lastOverall = (idx.toFloat() / selectedTracks.size) * 95f
                     val before = outDir.listFiles()?.map { it.name }?.toSet() ?: emptySet()
-                    YoutubeDL.getInstance().execute(req) { progress, eta, _ ->
-                        val base = (idx.toFloat() / selectedTracks.size) * 100f
-                        val part = (progress.coerceIn(0f, 100f) / selectedTracks.size)
-                        val msg = "Audio: ${track.displayName} (${idx + 1}/${selectedTracks.size})" +
-                            if (eta > 0) " • ${eta}s" else ""
-                        onProgress(base + part, msg)
+
+                    YoutubeDL.getInstance().execute(req) { progress, eta, line ->
+                        val match = progressRegex.find(line.trim())
+                        val parsedPct = match?.groupValues?.getOrNull(1)?.toFloatOrNull()
+                            ?: progress.takeIf { it >= 0f }
+                        val speed = match?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+                        if (parsedPct != null) {
+                            val overall = ((idx + parsedPct.coerceIn(0f, 100f) / 100f) / selectedTracks.size) * 95f
+                            lastOverall = maxOf(lastOverall, overall.coerceIn(0f, 95f))
+                            val speedPart = speed?.let { " • $it" } ?: ""
+                            onProgress(lastOverall, "Audio: ${track.displayName} (${idx + 1}/${selectedTracks.size})$speedPart")
+                        }
                     }
-                    val after = outDir.listFiles()?.filter { it.isFile && it.name !in before && !it.name.endsWith(".part") }.orEmpty()
+                    val after = outDir.listFiles()?.filter {
+                        it.isFile && it.name !in before && !it.name.endsWith(".part")
+                    }.orEmpty()
                     createdFiles.addAll(after)
                 }
             }
         }
 
-        // Also export copies to Android public Downloads/DubStream on Android 10+
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdFiles.isNotEmpty()) {
+            onProgress(98f, "Saving to Downloads/DubStream...")
             createdFiles.forEach { file ->
                 exportToPublicDownloads(context, file)
             }
@@ -279,6 +375,17 @@ object YtDlpEngine {
                 lastModifiedMs = it.lastModified()
             )
         }
+    }
+
+    private fun addFastNativeOptions(req: YoutubeDLRequest) {
+        req.addOption("--concurrent-fragments", "8")
+        req.addOption("--http-chunk-size", "10M")
+        req.addOption("--buffer-size", "16K")
+        req.addOption("--retries", "10")
+        req.addOption("--fragment-retries", "10")
+        req.addOption("--newline")
+        req.addOption("--no-playlist")
+        req.addOption("--no-warnings")
     }
 
     private fun exportToPublicDownloads(context: Context, file: File) {
@@ -334,7 +441,7 @@ object YtDlpEngine {
         val fps = f.optDouble("fps", 0.0)
         val tbr = f.optDouble("tbr", 0.0)
         return (if (isDirect) 10000.0 else 0.0) +
-            (if (isMp4) 3000.0 else 0.0) +
+            (if (isMp4) 4000.0 else 0.0) +
             (if (isH264) 2000.0 else if (vcodec.startsWith("vp9") || vcodec.startsWith("vp09")) 1000.0 else 0.0) +
             fps * 10.0 + tbr
     }

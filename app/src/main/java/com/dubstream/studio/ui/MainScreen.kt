@@ -32,6 +32,8 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -54,6 +56,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -75,6 +78,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import com.dubstream.studio.EngineInitState
+import com.dubstream.studio.engine.YtDlpEngine
 import com.dubstream.studio.model.AudioTrackInfo
 import com.dubstream.studio.model.ContainerFormat
 import com.dubstream.studio.model.DownloadMode
@@ -84,13 +88,15 @@ import com.dubstream.studio.ui.theme.DubColors
 import com.dubstream.studio.viewmodel.MainViewModel
 import java.io.File
 import java.util.Locale
-import kotlin.math.roundToInt
+
+private const val COLLAPSED_LANGUAGE_COUNT = 4
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
     val state by viewModel.state.collectAsState()
     val engineState by viewModel.engineState.collectAsState()
+    val dlState by viewModel.downloadState.collectAsState()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val en = state.uiLang == UiLang.EN
@@ -136,7 +142,7 @@ fun MainScreen(viewModel: MainViewModel) {
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = state.urlInput,
-                            onValueChange = viewModel::setUrl,
+                            onValueChange = { viewModel.setUrl(it, autoFetchIfPasted = true) },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
                             placeholder = {
@@ -155,14 +161,20 @@ fun MainScreen(viewModel: MainViewModel) {
                         Spacer(Modifier.height(10.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    clipboard.getText()?.text?.let { viewModel.setUrl(it.trim()) }
+                                    val clipText = clipboard.getText()?.text?.trim().orEmpty()
+                                    if (clipText.isNotEmpty()) {
+                                        val url = YtDlpEngine.extractFirstYouTubeUrl(clipText) ?: clipText
+                                        viewModel.fetchVideo(url)
+                                    }
                                 },
                                 shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, DubColors.BorderSoft)
+                                border = BorderStroke(1.dp, DubColors.BorderSoft),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                             ) {
                                 Icon(Icons.Rounded.ContentPaste, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(5.dp))
@@ -173,7 +185,8 @@ fun MainScreen(viewModel: MainViewModel) {
                                     viewModel.fetchVideo("https://www.youtube.com/watch?v=0e3GPea1Tyg")
                                 },
                                 shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, DubColors.BorderSoft)
+                                border = BorderStroke(1.dp, DubColors.BorderSoft),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                             ) {
                                 Icon(Icons.Rounded.Bolt, null, Modifier.size(16.dp), tint = DubColors.CyanNeon)
                                 Spacer(Modifier.width(4.dp))
@@ -270,7 +283,7 @@ fun MainScreen(viewModel: MainViewModel) {
                         }
                     }
 
-                    // Languages Section
+                    // Languages Section (Collapsed to top 4 until user clicks "More")
                     item {
                         GlassCard {
                             Row(
@@ -280,13 +293,13 @@ fun MainScreen(viewModel: MainViewModel) {
                             ) {
                                 Column {
                                     Text(
-                                        text = if (en) "1. Choose Audio Languages" else "1. भाषाएँ चुनें",
+                                        text = if (en) "1. Audio Language" else "1. ऑडियो भाषा चुनें",
                                         color = DubColors.TextPrimary,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 15.sp
                                     )
                                     Text(
-                                        text = if (en) "Select one or multiple dubbed/original tracks" else "एक या कई भाषाएँ चुनें",
+                                        text = if (en) "Hindi is pre-selected • Tap More for all" else "Hindi पहले से चुनी है • बाकी के लिए More दबाएँ",
                                         color = DubColors.TextMuted,
                                         fontSize = 12.sp
                                     )
@@ -296,30 +309,34 @@ fun MainScreen(viewModel: MainViewModel) {
                                     color = DubColors.RoseNeon
                                 )
                             }
-                            Spacer(Modifier.height(10.dp))
-                            OutlinedTextField(
-                                value = state.langSearch,
-                                onValueChange = viewModel::setLangSearch,
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true,
-                                leadingIcon = { Icon(Icons.Rounded.Search, null, tint = DubColors.TextMuted) },
-                                placeholder = {
-                                    Text(
-                                        if (en) "Search language (Hindi, English, Tamil)..." else "भाषा खोजें...",
-                                        color = DubColors.TextMuted,
-                                        fontSize = 13.sp
+
+                            if (state.showAllLanguages || state.langSearch.isNotEmpty()) {
+                                Spacer(Modifier.height(10.dp))
+                                OutlinedTextField(
+                                    value = state.langSearch,
+                                    onValueChange = viewModel::setLangSearch,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    leadingIcon = { Icon(Icons.Rounded.Search, null, tint = DubColors.TextMuted) },
+                                    placeholder = {
+                                        Text(
+                                            if (en) "Search language (Hindi, English, Tamil)..." else "भाषा खोजें...",
+                                            color = DubColors.TextMuted,
+                                            fontSize = 13.sp
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedContainerColor = DubColors.GlassCard,
+                                        unfocusedContainerColor = DubColors.GlassCard,
+                                        focusedBorderColor = DubColors.RoseNeon,
+                                        unfocusedBorderColor = DubColors.BorderSoft,
+                                        focusedTextColor = DubColors.TextPrimary,
+                                        unfocusedTextColor = DubColors.TextPrimary
                                     )
-                                },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedContainerColor = DubColors.GlassCard,
-                                    unfocusedContainerColor = DubColors.GlassCard,
-                                    focusedBorderColor = DubColors.RoseNeon,
-                                    unfocusedBorderColor = DubColors.BorderSoft,
-                                    focusedTextColor = DubColors.TextPrimary,
-                                    unfocusedTextColor = DubColors.TextPrimary
                                 )
-                            )
+                            }
+
                             Spacer(Modifier.height(8.dp))
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -347,17 +364,52 @@ fun MainScreen(viewModel: MainViewModel) {
                             Spacer(Modifier.height(10.dp))
 
                             val q = state.langSearch.trim().lowercase(Locale.ROOT)
-                            val filtered = info.audioTracks.filter {
+                            val matching = info.audioTracks.filter {
                                 q.isEmpty() ||
                                     it.displayName.lowercase(Locale.ROOT).contains(q) ||
                                     it.langCode.lowercase(Locale.ROOT).contains(q)
                             }
+                            val visibleTracks = if (state.showAllLanguages || q.isNotEmpty()) {
+                                matching
+                            } else {
+                                val top = matching.take(COLLAPSED_LANGUAGE_COUNT)
+                                val extraSelected = matching.drop(COLLAPSED_LANGUAGE_COUNT)
+                                    .filter { it.langCode in state.selectedLangCodes }
+                                top + extraSelected
+                            }
+
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                filtered.forEach { track ->
+                                visibleTracks.forEach { track ->
                                     LanguageRow(
                                         track = track,
                                         selected = track.langCode in state.selectedLangCodes,
                                         onToggle = { viewModel.toggleLanguage(track.langCode) }
+                                    )
+                                }
+                            }
+
+                            if (q.isEmpty() && matching.size > visibleTracks.size || state.showAllLanguages && matching.size > COLLAPSED_LANGUAGE_COUNT) {
+                                Spacer(Modifier.height(6.dp))
+                                val hiddenCount = (matching.size - visibleTracks.size).coerceAtLeast(0)
+                                TextButton(
+                                    onClick = viewModel::toggleShowAllLanguages,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        imageVector = if (state.showAllLanguages) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        tint = DubColors.CyanNeon
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = if (state.showAllLanguages) {
+                                            if (en) "Show less languages" else "कम भाषाएँ दिखाएँ"
+                                        } else {
+                                            if (en) "More languages (+$hiddenCount)" else "और भाषाएँ देखें (+$hiddenCount)"
+                                        },
+                                        color = DubColors.CyanNeon,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp
                                     )
                                 }
                             }
@@ -437,27 +489,32 @@ fun MainScreen(viewModel: MainViewModel) {
                                 Spacer(Modifier.height(10.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     ModePill(
-                                        label = "MKV (VLC / MX Player)",
-                                        selected = state.container == ContainerFormat.MKV,
-                                        onClick = { viewModel.setContainer(ContainerFormat.MKV) }
-                                    )
-                                    ModePill(
                                         label = "MP4 (Universal)",
                                         selected = state.container == ContainerFormat.MP4,
                                         onClick = { viewModel.setContainer(ContainerFormat.MP4) }
                                     )
+                                    ModePill(
+                                        label = "MKV (VLC / MX Player)",
+                                        selected = state.container == ContainerFormat.MKV,
+                                        onClick = { viewModel.setContainer(ContainerFormat.MKV) }
+                                    )
                                 }
                             }
 
-                            state.downloadError?.let { err ->
+                            val activeError = state.validationError ?: dlState.error
+                            activeError?.let { err ->
                                 Spacer(Modifier.height(10.dp))
                                 ErrorBanner(err)
                             }
 
                             Spacer(Modifier.height(14.dp))
                             NeonButton(
-                                text = if (en) "Start Fast Aria2c Download" else "फ़ास्ट डाउनलोड शुरू करें",
-                                enabled = !state.isDownloading,
+                                text = if (dlState.isDownloading) {
+                                    if (en) "Downloading..." else "डाउनलोड हो रहा है..."
+                                } else {
+                                    if (en) "Start Fast Download" else "फ़ास्ट डाउनलोड शुरू करें"
+                                },
+                                enabled = !dlState.isDownloading,
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = viewModel::startDownload
                             )
@@ -465,9 +522,9 @@ fun MainScreen(viewModel: MainViewModel) {
                     }
                 }
 
-                // Active Progress Card
+                // Active Progress Card with accurate real-time %
                 item {
-                    AnimatedVisibility(visible = state.isDownloading || state.recentOutputs.isNotEmpty() || state.progressStage.isNotEmpty()) {
+                    AnimatedVisibility(visible = dlState.isDownloading || dlState.outputs.isNotEmpty() || dlState.stage.isNotEmpty()) {
                         GlassCard {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -480,20 +537,20 @@ fun MainScreen(viewModel: MainViewModel) {
                                     fontWeight = FontWeight.Bold
                                 )
                                 GlowChip(
-                                    text = "${state.progressPct.roundToInt()}%",
-                                    color = if (state.progressPct >= 99.9f) DubColors.Emerald else DubColors.RoseNeon
+                                    text = String.format(Locale.US, "%.1f%%", dlState.progressPct),
+                                    color = if (dlState.progressPct >= 99.9f) DubColors.Emerald else DubColors.RoseNeon
                                 )
                             }
                             Spacer(Modifier.height(6.dp))
-                            Text(state.progressStage, color = DubColors.TextMuted, fontSize = 12.sp)
+                            Text(dlState.stage, color = DubColors.TextMuted, fontSize = 12.sp)
                             Spacer(Modifier.height(8.dp))
                             LinearProgressIndicator(
-                                progress = { (state.progressPct / 100f).coerceIn(0f, 1f) },
+                                progress = { (dlState.progressPct / 100f).coerceIn(0f, 1f) },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(9.dp)
+                                    .height(10.dp)
                                     .clip(RoundedCornerShape(99.dp)),
-                                color = DubColors.RoseNeon,
+                                color = if (dlState.progressPct >= 99.9f) DubColors.Emerald else DubColors.RoseNeon,
                                 trackColor = DubColors.GlassCard
                             )
                         }
@@ -565,22 +622,41 @@ private fun StudioTopBar(
                 }
                 Spacer(Modifier.width(12.dp))
                 Column {
+                    Text(
+                        text = "DubStream Studio",
+                        color = DubColors.TextPrimary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 17.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "DubStream Studio",
-                            color = DubColors.TextPrimary,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 17.sp
+                        val dotColor = when (engineState) {
+                            EngineInitState.Ready -> DubColors.Emerald
+                            EngineInitState.Loading -> DubColors.CyanNeon
+                            is EngineInitState.Error -> DubColors.RoseNeon
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(dotColor)
                         )
                         Spacer(Modifier.width(6.dp))
-                        GlowChip("STANDALONE", DubColors.CyanNeon)
+                        val statusText = when (engineState) {
+                            EngineInitState.Loading -> if (en) "Starting yt-dlp + FFmpeg..." else "इंजन शुरू हो रहा है..."
+                            EngineInitState.Ready -> if (en) "Ready • Multi-Language Downloader" else "तैयार • मल्टी-लैंग्वेज डाउनलोडर"
+                            is EngineInitState.Error -> engineState.message
+                        }
+                        Text(
+                            text = statusText,
+                            color = DubColors.TextMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                    val statusText = when (engineState) {
-                        EngineInitState.Loading -> if (en) "Starting yt-dlp + FFmpeg + Aria2c..." else "इंजन शुरू हो रहा है..."
-                        EngineInitState.Ready -> if (en) "Offline Engine Ready • No Server Needed" else "ऑफ़लाइन इंजन तैयार • बिना सर्वर"
-                        is EngineInitState.Error -> engineState.message
-                    }
-                    Text(statusText, color = DubColors.TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             Spacer(Modifier.width(8.dp))

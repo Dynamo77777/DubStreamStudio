@@ -3,6 +3,7 @@ package com.dubstream.studio.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.dubstream.studio.DownloadJobState
 import com.dubstream.studio.DubStreamApp
 import com.dubstream.studio.EngineInitState
 import com.dubstream.studio.engine.YtDlpEngine
@@ -27,15 +28,12 @@ data class MainUiState(
     val fetchError: String? = null,
     val videoInfo: VideoInfoResult? = null,
     val langSearch: String = "",
+    val showAllLanguages: Boolean = false,
     val selectedLangCodes: Set<String> = emptySet(),
     val selectedQuality: VideoQualityInfo? = null,
     val downloadMode: DownloadMode = DownloadMode.MULTI_AUDIO,
-    val container: ContainerFormat = ContainerFormat.MKV,
-    val isDownloading: Boolean = false,
-    val progressPct: Float = 0f,
-    val progressStage: String = "",
-    val downloadError: String? = null,
-    val recentOutputs: List<SavedMediaItem> = emptyList(),
+    val container: ContainerFormat = ContainerFormat.MP4,
+    val validationError: String? = null,
     val savedFiles: List<SavedMediaItem> = emptyList()
 )
 
@@ -43,9 +41,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as DubStreamApp
     val engineState: StateFlow<EngineInitState> = app.initState
+    val downloadState: StateFlow<DownloadJobState> = app.downloadState
 
     private val _state = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = _state.asStateFlow()
+
+    private var lastAutoFetchedUrl: String? = null
 
     init {
         refreshSavedFiles()
@@ -55,16 +56,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(uiLang = if (it.uiLang == UiLang.EN) UiLang.HI else UiLang.EN) }
     }
 
-    fun setUrl(url: String) {
-        _state.update { it.copy(urlInput = url, fetchError = null) }
+    fun setUrl(raw: String, autoFetchIfPasted: Boolean = true) {
+        val prev = _state.value.urlInput
+        _state.update { it.copy(urlInput = raw, fetchError = null) }
+
+        if (autoFetchIfPasted) {
+            val extracted = YtDlpEngine.extractFirstYouTubeUrl(raw)
+            val looksPasted = kotlin.math.abs(raw.length - prev.length) > 8
+            if (extracted != null && looksPasted && extracted != lastAutoFetchedUrl) {
+                lastAutoFetchedUrl = extracted
+                fetchVideo(extracted)
+            }
+        }
     }
 
     fun setLangSearch(query: String) {
         _state.update { it.copy(langSearch = query) }
     }
 
+    fun toggleShowAllLanguages() {
+        _state.update { it.copy(showAllLanguages = !it.showAllLanguages) }
+    }
+
     fun setDownloadMode(mode: DownloadMode) {
-        _state.update { it.copy(downloadMode = mode, downloadError = null) }
+        _state.update { it.copy(downloadMode = mode, validationError = null) }
     }
 
     fun setContainer(container: ContainerFormat) {
@@ -79,13 +94,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { cur ->
             val next = cur.selectedLangCodes.toMutableSet()
             if (!next.add(langCode)) next.remove(langCode)
-            cur.copy(selectedLangCodes = next, downloadError = null)
+            cur.copy(selectedLangCodes = next, validationError = null)
         }
     }
 
     fun selectAllLanguages() {
         val tracks = _state.value.videoInfo?.audioTracks ?: return
-        _state.update { it.copy(selectedLangCodes = tracks.map { t -> t.langCode }.toSet(), downloadError = null) }
+        _state.update {
+            it.copy(
+                selectedLangCodes = tracks.map { t -> t.langCode }.toSet(),
+                validationError = null
+            )
+        }
     }
 
     fun clearLanguages() {
@@ -98,15 +118,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.langCode == "hi" || it.langCode.startsWith("hi-") ||
                 it.langCode == "en" || it.langCode.startsWith("en-")
         }.map { it.langCode }.toSet()
-        _state.update { it.copy(selectedLangCodes = picked, downloadError = null) }
+        _state.update { it.copy(selectedLangCodes = picked, validationError = null) }
     }
 
     fun fetchVideo(overrideUrl: String? = null) {
         val rawUrl = (overrideUrl ?: _state.value.urlInput).trim()
+        val extracted = YtDlpEngine.extractFirstYouTubeUrl(rawUrl) ?: rawUrl
         if (overrideUrl != null) {
-            _state.update { it.copy(urlInput = rawUrl) }
+            _state.update { it.copy(urlInput = extracted) }
         }
-        if (!YtDlpEngine.isValidYouTubeUrl(rawUrl)) {
+        if (!YtDlpEngine.isValidYouTubeUrl(extracted)) {
             _state.update {
                 it.copy(fetchError = if (it.uiLang == UiLang.EN) "Enter a valid YouTube link." else "कृपया सही YouTube लिंक डालें।")
             }
@@ -114,20 +135,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (engineState.value !is EngineInitState.Ready) {
             _state.update {
-                it.copy(fetchError = if (it.uiLang == UiLang.EN) "Standalone engine is still initializing..." else "स्टैंडअलोन इंजन अभी तैयार हो रहा है...")
+                it.copy(fetchError = if (it.uiLang == UiLang.EN) "Engine is still starting up, please wait a second..." else "इंजन अभी शुरू हो रहा है, एक सेकंड प्रतीक्षा करें...")
             }
             return
         }
 
+        lastAutoFetchedUrl = extracted
         viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(isFetching = true, fetchError = null, videoInfo = null) }
+            _state.update {
+                it.copy(
+                    isFetching = true,
+                    fetchError = null,
+                    videoInfo = null,
+                    showAllLanguages = false,
+                    validationError = null
+                )
+            }
             try {
-                val info = YtDlpEngine.fetchVideoInfo(rawUrl)
-                val defaultLangs = buildSet {
-                    info.audioTracks.firstOrNull { it.langCode == "hi" || it.langCode.startsWith("hi-") }?.let { add(it.langCode) }
-                    (info.audioTracks.firstOrNull { it.isOriginal } ?: info.audioTracks.firstOrNull())?.let { add(it.langCode) }
+                val info = YtDlpEngine.fetchVideoInfo(extracted)
+                // Default selected audio language: Hindi ONLY (fallback to original if Hindi absent)
+                val hindiTrack = info.audioTracks.firstOrNull {
+                    it.langCode.equals("hi", ignoreCase = true) || it.langCode.startsWith("hi-", ignoreCase = true)
                 }
+                val defaultLangs = if (hindiTrack != null) {
+                    setOf(hindiTrack.langCode)
+                } else {
+                    (info.audioTracks.firstOrNull { it.isOriginal } ?: info.audioTracks.firstOrNull())
+                        ?.let { setOf(it.langCode) } ?: emptySet()
+                }
+
                 val defaultQuality = info.videoQualities.firstOrNull { it.height == 720 }
+                    ?: info.videoQualities.firstOrNull { it.height == 1080 }
                     ?: info.videoQualities.firstOrNull()
 
                 _state.update {
@@ -153,50 +191,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val chosen = info.audioTracks.filter { it.langCode in cur.selectedLangCodes }
         if (chosen.isEmpty()) {
             _state.update {
-                it.copy(downloadError = if (it.uiLang == UiLang.EN) "Select at least one language." else "कम से कम एक भाषा चुनें।")
+                it.copy(validationError = if (it.uiLang == UiLang.EN) "Select at least one language." else "कम से कम एक भाषा चुनें।")
             }
             return
         }
-
-        viewModelScope.launch(Dispatchers.IO) {
-            _state.update {
-                it.copy(
-                    isDownloading = true,
-                    progressPct = 0f,
-                    progressStage = "Starting Aria2c turbo engine...",
-                    downloadError = null,
-                    recentOutputs = emptyList()
-                )
-            }
-            try {
-                val outputs = YtDlpEngine.download(
-                    context = app,
-                    info = info,
-                    videoQuality = cur.selectedQuality,
-                    selectedTracks = chosen,
-                    mode = cur.downloadMode,
-                    container = cur.container
-                ) { pct, stage ->
-                    _state.update { it.copy(progressPct = pct, progressStage = stage) }
-                }
-                _state.update {
-                    it.copy(
-                        isDownloading = false,
-                        progressPct = 100f,
-                        progressStage = if (it.uiLang == UiLang.EN) "Saved to Downloads/DubStream!" else "Downloads/DubStream में सेव हो गया!",
-                        recentOutputs = outputs
-                    )
-                }
-                refreshSavedFiles()
-            } catch (e: Exception) {
-                _state.update {
-                    it.copy(
-                        isDownloading = false,
-                        downloadError = e.message ?: "Download failed"
-                    )
-                }
-            }
-        }
+        _state.update { it.copy(validationError = null) }
+        app.clearDownloadError()
+        app.startBackgroundDownload(
+            info = info,
+            videoQuality = cur.selectedQuality,
+            selectedTracks = chosen,
+            mode = cur.downloadMode,
+            container = cur.container,
+            onFinished = { refreshSavedFiles() }
+        )
     }
 
     fun refreshSavedFiles() {
