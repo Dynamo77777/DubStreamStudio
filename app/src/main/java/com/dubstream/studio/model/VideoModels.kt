@@ -9,8 +9,17 @@ enum class DownloadMode {
 }
 
 enum class ContainerFormat(val ext: String) {
-    MKV("mkv"),
-    MP4("mp4")
+    MP4("mp4"),
+    MKV("mkv")
+}
+
+enum class DownloadStatus {
+    IDLE,
+    RUNNING,
+    PAUSED,
+    DONE,
+    CANCELLED,
+    ERROR
 }
 
 data class AudioTrackInfo(
@@ -52,4 +61,12 @@ data class SavedMediaItem(
     val path: String,
     val sizeBytes: Long,
     val lastModifiedMs: Long
+)
+
+data class DownloadJobRequest(
+    val info: VideoInfoResult,
+    val videoQuality: VideoQualityInfo?,
+    val selectedTracks: List<AudioTrackInfo>,
+    val mode: DownloadMode,
+    val container: ContainerFormat
 )

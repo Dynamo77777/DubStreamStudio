@@ -31,7 +31,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -55,13 +54,14 @@ import coil.compose.AsyncImage
 import com.dubstream.studio.engine.YtDlpEngine
 import com.dubstream.studio.model.ContainerFormat
 import com.dubstream.studio.model.DownloadMode
+import com.dubstream.studio.model.DownloadStatus
 import com.dubstream.studio.model.VideoInfoResult
 import com.dubstream.studio.model.VideoQualityInfo
+import com.dubstream.studio.ui.AnimatedProgressCard
 import com.dubstream.studio.ui.theme.DubColors
 import com.dubstream.studio.ui.theme.DubStreamTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.util.Locale
 
 class ShareDownloadActivity : ComponentActivity() {
 
@@ -128,7 +128,7 @@ private fun SharePopupSheet(
         isFetching = true
         fetchError = null
         try {
-            val info = withContext(Dispatchers.IO) { YtDlpEngine.fetchVideoInfo(url) }
+            val info = withContext(Dispatchers.IO) { YtDlpEngine.fetchVideoInfo(app, url) }
             videoInfo = info
 
             val hindi = info.audioTracks.firstOrNull {
@@ -150,7 +150,6 @@ private fun SharePopupSheet(
         }
     }
 
-    // Translucent backdrop; tapping outside dismisses back to YouTube
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -307,80 +306,58 @@ private fun SharePopupSheet(
                             }
                         }
 
-                        if (startedFromPopup || dlState.isDownloading) {
+                        if (startedFromPopup && dlState.status != DownloadStatus.IDLE) {
                             Spacer(Modifier.height(12.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(dlState.stage, color = DubColors.TextMuted, fontSize = 11.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    String.format(Locale.US, "%.1f%%", dlState.progressPct),
-                                    color = DubColors.Emerald,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp
-                                )
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            LinearProgressIndicator(
-                                progress = { (dlState.progressPct / 100f).coerceIn(0f, 1f) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(8.dp)
-                                    .clip(RoundedCornerShape(99.dp)),
-                                color = DubColors.RoseNeon,
-                                trackColor = DubColors.GlassCard
+                            AnimatedProgressCard(
+                                en = true,
+                                dlState = dlState,
+                                onPause = app::pauseDownload,
+                                onResume = app::resumeDownload,
+                                onCancel = app::cancelDownload
                             )
-                            dlState.error?.let { err ->
-                                Spacer(Modifier.height(6.dp))
-                                Text(err, color = Color(0xFFFECACA), fontSize = 11.sp)
-                            }
                         }
 
                         Spacer(Modifier.height(14.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (startedFromPopup && dlState.isDownloading) {
-                                OutlinedButton(
-                                    onClick = onDismiss,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(1.dp, DubColors.BorderBright)
-                                ) {
-                                    Text("Download in Background", color = DubColors.TextPrimary)
-                                }
-                            } else {
-                                Button(
-                                    onClick = {
-                                        val chosen = info.audioTracks.filter { it.langCode in selectedLangs }
-                                            .ifEmpty { info.audioTracks.take(1) }
-                                        startedFromPopup = true
-                                        app.clearDownloadError()
-                                        app.startBackgroundDownload(
-                                            info = info,
-                                            videoQuality = selectedQuality,
-                                            selectedTracks = chosen,
-                                            mode = DownloadMode.MULTI_AUDIO,
-                                            container = ContainerFormat.MP4
-                                        )
-                                    },
-                                    enabled = !dlState.isDownloading,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = DubColors.RoseNeon),
-                                    contentPadding = PaddingValues(vertical = 13.dp)
-                                ) {
-                                    Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = if (startedFromPopup && dlState.progressPct >= 99.9f) {
-                                            "Saved to Downloads/DubStream ✓"
-                                        } else {
-                                            "Download MP4 Now"
-                                        },
-                                        fontWeight = FontWeight.Bold
+                        if (startedFromPopup && (dlState.isDownloading || dlState.isPaused)) {
+                            OutlinedButton(
+                                onClick = onDismiss,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, DubColors.BorderBright)
+                            ) {
+                                Text("Keep Downloading in Background", color = DubColors.TextPrimary)
+                            }
+                        } else {
+                            Button(
+                                onClick = {
+                                    val chosen = info.audioTracks.filter { it.langCode in selectedLangs }
+                                        .ifEmpty { info.audioTracks.take(1) }
+                                    startedFromPopup = true
+                                    app.clearDownloadError()
+                                    app.startBackgroundDownload(
+                                        info = info,
+                                        videoQuality = selectedQuality,
+                                        selectedTracks = chosen,
+                                        mode = DownloadMode.MULTI_AUDIO,
+                                        container = ContainerFormat.MP4
                                     )
-                                }
+                                },
+                                enabled = !dlState.isDownloading,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = DubColors.RoseNeon),
+                                contentPadding = PaddingValues(vertical = 13.dp)
+                            ) {
+                                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = if (startedFromPopup && dlState.status == DownloadStatus.DONE) {
+                                        "Saved to Downloads/DubStream ✓"
+                                    } else {
+                                        "Download MP4 Now"
+                                    },
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }

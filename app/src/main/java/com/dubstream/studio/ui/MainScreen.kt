@@ -3,6 +3,13 @@ package com.dubstream.studio.ui
 import android.content.Context
 import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,6 +23,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,12 +36,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -49,7 +60,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -66,6 +76,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -77,11 +88,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
+import com.dubstream.studio.DownloadJobState
 import com.dubstream.studio.EngineInitState
 import com.dubstream.studio.engine.YtDlpEngine
 import com.dubstream.studio.model.AudioTrackInfo
 import com.dubstream.studio.model.ContainerFormat
 import com.dubstream.studio.model.DownloadMode
+import com.dubstream.studio.model.DownloadStatus
 import com.dubstream.studio.model.SavedMediaItem
 import com.dubstream.studio.model.UiLang
 import com.dubstream.studio.ui.theme.DubColors
@@ -283,7 +296,7 @@ fun MainScreen(viewModel: MainViewModel) {
                         }
                     }
 
-                    // Languages Section (Collapsed to top 4 until user clicks "More")
+                    // Languages Section (Top 4 + More toggle)
                     item {
                         GlassCard {
                             Row(
@@ -388,7 +401,9 @@ fun MainScreen(viewModel: MainViewModel) {
                                 }
                             }
 
-                            if (q.isEmpty() && matching.size > visibleTracks.size || state.showAllLanguages && matching.size > COLLAPSED_LANGUAGE_COUNT) {
+                            if ((q.isEmpty() && matching.size > visibleTracks.size) ||
+                                (state.showAllLanguages && matching.size > COLLAPSED_LANGUAGE_COUNT)
+                            ) {
                                 Spacer(Modifier.height(6.dp))
                                 val hiddenCount = (matching.size - visibleTracks.size).coerceAtLeast(0)
                                 TextButton(
@@ -509,12 +524,12 @@ fun MainScreen(viewModel: MainViewModel) {
 
                             Spacer(Modifier.height(14.dp))
                             NeonButton(
-                                text = if (dlState.isDownloading) {
-                                    if (en) "Downloading..." else "डाउनलोड हो रहा है..."
-                                } else {
-                                    if (en) "Start Fast Download" else "फ़ास्ट डाउनलोड शुरू करें"
+                                text = when {
+                                    dlState.isDownloading -> if (en) "Downloading in Background..." else "डाउनलोड चल रहा है..."
+                                    dlState.isPaused -> if (en) "Paused (Tap Resume Below)" else "रुका हुआ है"
+                                    else -> if (en) "Start Fast Download" else "फ़ास्ट डाउनलोड शुरू करें"
                                 },
-                                enabled = !dlState.isDownloading,
+                                enabled = !dlState.isDownloading && !dlState.isPaused,
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = viewModel::startDownload
                             )
@@ -522,38 +537,16 @@ fun MainScreen(viewModel: MainViewModel) {
                     }
                 }
 
-                // Active Progress Card with accurate real-time %
+                // Animated Download Progress Card (with Pause / Resume / Cancel)
                 item {
-                    AnimatedVisibility(visible = dlState.isDownloading || dlState.outputs.isNotEmpty() || dlState.stage.isNotEmpty()) {
-                        GlassCard {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = if (en) "Download Progress" else "डाउनलोड प्रगति",
-                                    color = DubColors.TextPrimary,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                GlowChip(
-                                    text = String.format(Locale.US, "%.1f%%", dlState.progressPct),
-                                    color = if (dlState.progressPct >= 99.9f) DubColors.Emerald else DubColors.RoseNeon
-                                )
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Text(dlState.stage, color = DubColors.TextMuted, fontSize = 12.sp)
-                            Spacer(Modifier.height(8.dp))
-                            LinearProgressIndicator(
-                                progress = { (dlState.progressPct / 100f).coerceIn(0f, 1f) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(10.dp)
-                                    .clip(RoundedCornerShape(99.dp)),
-                                color = if (dlState.progressPct >= 99.9f) DubColors.Emerald else DubColors.RoseNeon,
-                                trackColor = DubColors.GlassCard
-                            )
-                        }
+                    AnimatedVisibility(visible = dlState.status != DownloadStatus.IDLE) {
+                        AnimatedProgressCard(
+                            en = en,
+                            dlState = dlState,
+                            onPause = viewModel::pauseDownload,
+                            onResume = viewModel::resumeDownload,
+                            onCancel = viewModel::cancelDownload
+                        )
                     }
                 }
 
@@ -591,6 +584,221 @@ fun MainScreen(viewModel: MainViewModel) {
                         onOpen = { openMediaFile(context, item) },
                         onShare = { shareMediaFile(context, item) },
                         onDelete = { viewModel.deleteFile(item) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AnimatedProgressCard(
+    en: Boolean,
+    dlState: DownloadJobState,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val isRunning = dlState.status == DownloadStatus.RUNNING
+    val isPaused = dlState.status == DownloadStatus.PAUSED
+    val isDone = dlState.status == DownloadStatus.DONE
+
+    val animatedProgress by animateFloatAsState(
+        targetValue = (dlState.progressPct / 100f).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 320),
+        label = "progressFill"
+    )
+
+    val infiniteTransition = rememberInfiniteTransition(label = "studioAnim")
+    val shimmerOffset by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 600f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1400, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "shimmer"
+    )
+    val barPulse1 by infiniteTransition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(420), RepeatMode.Reverse),
+        label = "eq1"
+    )
+    val barPulse2 by infiniteTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.3f,
+        animationSpec = infiniteRepeatable(tween(510), RepeatMode.Reverse),
+        label = "eq2"
+    )
+    val barPulse3 by infiniteTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0.95f,
+        animationSpec = infiniteRepeatable(tween(370), RepeatMode.Reverse),
+        label = "eq3"
+    )
+
+    GlassCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                if (isRunning) {
+                    // Animated equalizer bars
+                    Row(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(DubColors.RoseNeon.copy(alpha = 0.16f))
+                            .padding(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        listOf(barPulse1, barPulse2, barPulse3).forEach { h ->
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(h)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(DubColors.RoseNeon)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(10.dp))
+                } else if (isDone) {
+                    Icon(Icons.Rounded.CheckCircle, null, tint = DubColors.Emerald, modifier = Modifier.size(24.dp))
+                    Spacer(Modifier.width(8.dp))
+                } else if (isPaused) {
+                    Icon(Icons.Rounded.Pause, null, tint = DubColors.CyanNeon, modifier = Modifier.size(24.dp))
+                    Spacer(Modifier.width(8.dp))
+                }
+
+                Column {
+                    Text(
+                        text = when (dlState.status) {
+                            DownloadStatus.RUNNING -> if (en) "Downloading (Background Active)" else "डाउनलोड चल रहा है"
+                            DownloadStatus.PAUSED -> if (en) "Download Paused" else "डाउनलोड रुका हुआ"
+                            DownloadStatus.DONE -> if (en) "Download Complete" else "डाउनलोड पूरा हुआ"
+                            DownloadStatus.CANCELLED -> if (en) "Download Cancelled" else "डाउनलोड रद्द"
+                            DownloadStatus.ERROR -> if (en) "Download Failed" else "डाउनलोड विफल"
+                            DownloadStatus.IDLE -> ""
+                        },
+                        color = DubColors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                    if (dlState.title.isNotBlank()) {
+                        Text(
+                            text = dlState.title,
+                            color = DubColors.TextMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.width(8.dp))
+            GlowChip(
+                text = String.format(Locale.US, "%.1f%%", dlState.progressPct),
+                color = when (dlState.status) {
+                    DownloadStatus.DONE -> DubColors.Emerald
+                    DownloadStatus.PAUSED -> DubColors.CyanNeon
+                    else -> DubColors.RoseNeon
+                }
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Text(dlState.stage, color = DubColors.TextMuted, fontSize = 12.sp)
+
+        if (dlState.speed.isNotBlank() || dlState.eta.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (dlState.speed.isNotBlank()) {
+                    GlowChip("⚡ ${dlState.speed}", DubColors.CyanNeon)
+                }
+                if (dlState.eta.isNotBlank()) {
+                    GlowChip("⏱ ETA ${dlState.eta}", DubColors.OrangeGlow)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Animated Flowing Neon Progress Bar
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(13.dp)
+                .clip(RoundedCornerShape(99.dp))
+                .background(DubColors.GlassCard)
+                .border(1.dp, DubColors.BorderSoft, RoundedCornerShape(99.dp))
+        ) {
+            val fillBrush = when {
+                isDone -> Brush.horizontalGradient(listOf(DubColors.Emerald, Color(0xFF34D399)))
+                isPaused -> Brush.horizontalGradient(listOf(DubColors.CyanNeon, Color(0xFF818CF8)))
+                else -> Brush.linearGradient(
+                    colors = listOf(DubColors.RoseNeon, DubColors.OrangeGlow, DubColors.CyanNeon, DubColors.RoseNeon),
+                    start = Offset(shimmerOffset - 300f, 0f),
+                    end = Offset(shimmerOffset + 300f, 0f)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(animatedProgress)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(99.dp))
+                    .background(fillBrush)
+            )
+        }
+
+        if (isRunning || isPaused) {
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = if (isPaused) onResume else onPause,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, DubColors.CyanNeon)
+                ) {
+                    Icon(
+                        imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        contentDescription = null,
+                        tint = DubColors.CyanNeon,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (isPaused) (if (en) "Resume" else "जारी रखें") else (if (en) "Pause" else "रोकें"),
+                        color = DubColors.TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onCancel,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, DubColors.RoseNeon)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = null,
+                        tint = DubColors.RoseNeon,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (en) "Cancel" else "रद्द करें",
+                        color = DubColors.RoseNeon,
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }

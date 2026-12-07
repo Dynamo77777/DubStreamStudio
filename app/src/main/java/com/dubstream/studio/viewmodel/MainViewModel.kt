@@ -152,8 +152,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             try {
-                val info = YtDlpEngine.fetchVideoInfo(extracted)
-                // Default selected audio language: Hindi ONLY (fallback to original if Hindi absent)
+                val info = YtDlpEngine.fetchVideoInfo(app, extracted)
                 val hindiTrack = info.audioTracks.firstOrNull {
                     it.langCode.equals("hi", ignoreCase = true) || it.langCode.startsWith("hi-", ignoreCase = true)
                 }
@@ -206,6 +205,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             onFinished = { refreshSavedFiles() }
         )
     }
+
+    fun pauseDownload() = app.pauseDownload()
+    fun resumeDownload() = app.resumeDownload()
+    fun cancelDownload() = app.cancelDownload()
 
     fun refreshSavedFiles() {
         viewModelScope.launch(Dispatchers.IO) {
